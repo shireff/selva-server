@@ -1,3 +1,4 @@
+import mongoose from "mongoose";
 import { validationResult } from "express-validator";
 import CartItem from "../modals/cartItemModel.js";
 import Product from "../modals/productModel.js";
@@ -151,25 +152,53 @@ export const deleteProduct = async (req, res) => {
   }
 };
 
+// Cart and wishlist are guest-scoped: the shop has no working login flow yet, so
+// the browser keeps a stable 24-hex id in localStorage and sends it in x-cart-id.
+const GUEST_USER_ID = "000000000000000000000001";
+
+const cartUserId = (req) => {
+  const fromRequest =
+    req.get("x-cart-id") || req.body?.cartId || req.query?.cartId;
+  return mongoose.isValidObjectId(fromRequest) ? String(fromRequest) : GUEST_USER_ID;
+};
+
+const toCartProduct = (product) => ({
+  id: String(product._id),
+  name: product.name,
+  price: product.price,
+  discountPrice: product.discountPrice,
+  image: product.image,
+  images: product.image ? [product.image] : [],
+  category: product.category,
+  brand: product.brand,
+  inStock: product.inStock,
+  stockQuantity: product.stockQuantity,
+});
+
 // Add item to cart
 export const addToCart = async (req, res) => {
   try {
-    const { productId, quantity } = req.body;
+    const { productId } = req.body ?? {};
+    const quantity = Math.max(1, Number(req.body?.quantity) || 1);
 
-    // Check if product exists
+    if (!mongoose.isValidObjectId(productId)) {
+      return res.status(400).json({ message: "A valid productId is required" });
+    }
+
     const product = await Product.findById(productId);
     if (!product) {
       return res.status(404).json({ message: "Product not found" });
     }
 
-    // Add to cart (Assuming there's a logged-in user and userId is available in the request)
-    const cartItem = new CartItem({
-      productId,
-      quantity,
-      userId: req.user.id, // Assuming the user is authenticated and `req.user.id` is available
-    });
-
-    await cartItem.save();
+    const userId = cartUserId(req);
+    const existing = await CartItem.findOne({ productId, userId });
+    const cartItem = existing
+      ? await CartItem.findByIdAndUpdate(
+          existing._id,
+          { quantity: existing.quantity + quantity },
+          { new: true }
+        )
+      : await CartItem.create({ productId, quantity, userId });
 
     res.status(201).json({ message: "Item added to cart", cartItem });
   } catch (error) {
@@ -177,14 +206,54 @@ export const addToCart = async (req, res) => {
   }
 };
 
-// Get all cart items
+// Get all cart items with product details
 export const getCartItems = async (req, res) => {
   try {
-    // Fetch all cart items for the user
-    const cartItems = await CartItem.find({ userId: req.user.id }).populate(
+    const cartItems = await CartItem.find({ userId: cartUserId(req) }).populate(
       "productId"
     );
-    res.json({ cart: cartItems });
+
+    const cart = cartItems
+      .filter((item) => item.productId)
+      .map((item) => ({
+        productId: String(item.productId._id),
+        quantity: item.quantity,
+        product: toCartProduct(item.productId),
+      }));
+
+    res.json({ cart });
+  } catch (error) {
+    res.status(500).json({ message: "Server error", error: error.message });
+  }
+};
+
+// Set the quantity of one cart item (0 removes it)
+export const setCartQuantity = async (req, res) => {
+  try {
+    const { productId } = req.params;
+    const quantity = Number(req.body?.quantity);
+
+    if (!Number.isFinite(quantity) || quantity < 0) {
+      return res.status(400).json({ message: "A quantity of 0 or more is required" });
+    }
+
+    const userId = cartUserId(req);
+    if (quantity === 0) {
+      await CartItem.findOneAndDelete({ productId, userId });
+      return res.json({ message: "Item removed from cart" });
+    }
+
+    const cartItem = await CartItem.findOneAndUpdate(
+      { productId, userId },
+      { quantity: Math.floor(quantity) },
+      { new: true }
+    );
+
+    if (!cartItem) {
+      return res.status(404).json({ message: "Item not found in cart" });
+    }
+
+    res.json({ message: "Cart updated", cartItem });
   } catch (error) {
     res.status(500).json({ message: "Server error", error: error.message });
   }
@@ -195,11 +264,11 @@ export const removeFromCart = async (req, res) => {
   try {
     const { productId } = req.params;
 
-    // Find and remove the cart item
     const cartItem = await CartItem.findOneAndDelete({
       productId,
-      userId: req.user.id,
+      userId: cartUserId(req),
     });
+
     if (!cartItem) {
       return res.status(404).json({ message: "Item not found in cart" });
     }
@@ -210,34 +279,37 @@ export const removeFromCart = async (req, res) => {
   }
 };
 
+// Wishlist model lives here because the app has no separate wishlist module yet.
+const wishlistSchema = new mongoose.Schema(
+  {
+    productId: { type: mongoose.Schema.Types.ObjectId, ref: "Product", required: true },
+    userId: { type: String, required: true },
+  },
+  { timestamps: true }
+);
+wishlistSchema.index({ productId: 1, userId: 1 }, { unique: true });
+const WishlistItem =
+  mongoose.models.WishlistItem || mongoose.model("WishlistItem", wishlistSchema);
+
 // Toggle wishlist item
 export const toggleWishlist = async (req, res) => {
   try {
-    const { productId } = req.body;
+    const { productId } = req.body ?? {};
 
-    // Assuming you have a wishlist system or another model to track wishlist items
-    // This will just be a simple toggling logic for now
-
-    // For demonstration, we can add/remove the product from the wishlist (in MongoDB)
-    const wishlistItem = await WishlistItem.findOne({
-      productId,
-      userId: req.user.id,
-    });
-
-    if (wishlistItem) {
-      // Remove from wishlist if it exists
-      await wishlistItem.remove();
-      res.json({ message: "Item removed from wishlist" });
-    } else {
-      // Add to wishlist if it doesn't exist
-      const newWishlistItem = new WishlistItem({
-        productId,
-        userId: req.user.id,
-      });
-
-      await newWishlistItem.save();
-      res.json({ message: "Item added to wishlist" });
+    if (!mongoose.isValidObjectId(productId)) {
+      return res.status(400).json({ message: "A valid productId is required" });
     }
+
+    const userId = cartUserId(req);
+    const existing = await WishlistItem.findOne({ productId, userId });
+
+    if (existing) {
+      await WishlistItem.deleteOne({ _id: existing._id });
+      return res.json({ productId, isInWishlist: false });
+    }
+
+    await WishlistItem.create({ productId, userId });
+    res.json({ productId, isInWishlist: true });
   } catch (error) {
     res.status(500).json({ message: "Server error", error: error.message });
   }

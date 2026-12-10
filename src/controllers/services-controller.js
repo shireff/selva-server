@@ -81,9 +81,12 @@ export const updateService = async (req, res) => {
       return res.status(400).json({ errors: errors.array() });
     }
 
-    let imageUrl = service.image; 
+    let imageUrl = service.image;
     if (req.file && req.file.path) {
       imageUrl = req.file.path;
+    } else if (typeof req.body.image === "string" && req.body.image.trim()) {
+      // Allow pointing at an existing image URL without uploading a new file
+      imageUrl = req.body.image.trim();
     }
 
     // Update the service with the new data

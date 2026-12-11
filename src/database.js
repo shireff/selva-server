@@ -1,18 +1,23 @@
 import mongoose from "mongoose";
 
 const connectDB = async () => {
+  if (mongoose.connection.readyState === 1) return;
+
+  const uri = process.env.MONGODB_URI;
+  if (!uri) {
+    throw new Error("MONGODB_URI is not set");
+  }
+
   try {
-    const uri =
-      process.env.MONGODB_URI ||
-      "mongodb+srv://shireffn369:shireffnady@cluster0.qkehe.mongodb.net/helana?retryWrites=true&w=majority";
     const conn = await mongoose.connect(uri, {
-      useNewUrlParser: true,
-      useUnifiedTopology: true,
+      serverSelectionTimeoutMS: 15000,
     });
     console.log(`MongoDB connected: ${conn.connection.host}`);
   } catch (error) {
+    // Rethrow instead of exiting the process: a database blip must not take
+    // the whole function down, and the caller can answer with a clean error.
     console.error(`Error From database.js: ${error.message}`);
-    process.exit(1); // Exit the process with failure code
+    throw error;
   }
 };
 
